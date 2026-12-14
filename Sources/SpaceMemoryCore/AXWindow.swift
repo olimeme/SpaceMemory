@@ -131,9 +131,10 @@ final class AXWindow {
         }
     }
 
-    /// The normal window under a point, or nil if a menu, the Dock or similar is on top of it.
+    /// Ignore overlays (including the full-display Dock layer). WindowManager
+    /// still requires actual window movement before accepting a drag.
     static func at(_ point: CGPoint) -> AXWindow? {
-        guard let top = listedWindows().first(where: { $0.bounds.contains(point) }), top.layer == 0 else { return nil }
+        guard let top = listedWindows().first(where: { $0.layer == 0 && $0.bounds.contains(point) }) else { return nil }
         return windows(ofPID: top.pid).first { $0.id == top.id && $0.isStandard }
     }
 
