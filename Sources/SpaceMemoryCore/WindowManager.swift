@@ -966,7 +966,7 @@ final class WindowManager {
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            self?.dockWhenReady(waiting, sessionID: sessionID, started: started, deadline: deadline)
+            self?.dockWhenReady(waiting, sessionID: sessionID, started: started, deadline: deadline, settlesMain: settlesMain)
         }
     }
 
