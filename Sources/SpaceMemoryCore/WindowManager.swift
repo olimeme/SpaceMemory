@@ -74,9 +74,69 @@ final class WindowManager {
     private let tap = EventTap()
     private var phase = Phase.idle
     private var shake = ShakeDetector()
-    private(set) var entries: [ManagedEntry] = []
+    private lazy var parkingMonitor: ParkingMonitor = {
+        let monitor = ParkingMonitor()
+        monitor.onCheck = { [weak self] ids in self?.checkParking(ids) }
+        monitor.onFocus = { [weak self] in self?.followFocus() }
+        return monitor
+    }()
+
+    // Only reconcile managed background cards in the current Space. Never
+    // manufacture coordinates from a failed AX read or force focus changes.
+    private func checkParking(_ ids: Set<CGWindowID>) {
+        guard let session = focus else { return }
+        guard session.initialDockingDone, case .idle = phase, switcher == nil,
+              !isContentDragging, NSEvent.pressedMouseButtons == 0 else {
+            parkingMonitor.deferChecks(ids)
+            return
+        }
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              let visible = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],0)
+                  as? [[String:Any]] else { return }
+        var frames: [CGWindowID:CGRect] = [:]
+        for row in visible {
+            guard let id = row[kCGWindowNumber as String] as? CGWindowID,
+                  id == session.main.id || ids.contains(id),
+                  row[kCGWindowLayer as String] as? Int == 0,
+                  let bounds = row[kCGWindowBounds as String] as? [String:CGFloat],
+                  let frame = CGRect(dictionaryRepresentation:bounds as CFDictionary) else { continue }
+            frames[id] = frame
+        }
+        guard let anchor = frames[session.main.id], session.visible.intersects(anchor) else { return }
+        for card in entries where ids.contains(card.window.id) && card.fromFocusMode &&
+                card.dockEdge != nil && card.wantsParked {
+            if card === hovered {
+                parkingMonitor.deferChecks([card.window.id])
+                continue
+            }
+            let win = card.window
+            guard win.id != session.main.id,
+                  let frame = frames[win.id], session.visible.intersection(frame).width > 8,
+                  !Screens.isParked(frame.origin) else { continue }
+            // A focused document can have parked siblings in the same process.
+            if win.pid == app.processIdentifier {
+                guard win.pid == session.main.pid,
+                      AXWindow.focused(ofPID: win.pid)?.id == session.main.id else { continue }
+            }
+            guard let origin = win.origin,
+                  abs(origin.x-frame.minX) < 2, abs(origin.y-frame.minY) < 2,
+                  win.isStandard, !win.isFullScreen else { continue }
+            Log.write("parking: drift id=\(win.id) x=\(Int(origin.x)) y=\(Int(origin.y))")
+            guard !UserDefaults.standard.bool(forKey:"SpaceMemory.observeOnly"),
+                  NSEvent.pressedMouseButtons == 0,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+                  parkingMonitor.allowRepair(win.id) else { continue }
+            parkingMonitor.noteCommand(win.id, "repair")
+            if !win.setOrigin(Screens.parkingOrigin) { Log.write("parking: repair refused id=\(win.id)") }
+        }
+    }
+
+    private(set) var entries: [ManagedEntry] = [] {
+        didSet { if focus != nil { parkingMonitor.sync(main:focus?.main,cards:entries) } }
+    }
     private var focus: FocusSession? {
         didSet {
+            if oldValue?.main.id != focus?.main.id { parkingMonitor.sync(main:focus?.main,cards:entries) }
             if (oldValue == nil) != (focus == nil) { onFocusModeChanged?(focus != nil) }
         }
     }
@@ -139,7 +199,9 @@ final class WindowManager {
         case .down: pressed(at: point)
         case .cardDown: cardPressed(at: point)
         case .dragged: dragged(to: point, time: time)
-        case .up: released(at: point)
+        case .up:
+            released(at: point)
+            parkingMonitor.resumeChecks()
         case .moved: cursorMoved(to: point)
         }
     }
@@ -304,6 +366,7 @@ final class WindowManager {
 
     private func park(_ entry: ManagedEntry, attempt: Int, started: TimeInterval) {
         guard entry.wantsParked else { return }
+        parkingMonitor.noteCommand(entry.window.id, "park")
         entry.window.setOrigin(Screens.parkingOrigin)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak entry] in
             guard let self, let entry, entry.wantsParked else { return }
@@ -484,8 +547,8 @@ final class WindowManager {
         }
         guard case .idle = phase, switcher == nil else { return }
         ticks += 1
-        // ⌘` changes focus without activating an app, so there's no notification for it.
-        if focus != nil, ticks % 2 == 0 { followFocus() }
+        // Fallback for missing notifications and updates to the main capture size.
+        if let session = focus, ticks % (parkingMonitor.reportsFocus(session.main.pid) ? 10 : 2) == 0 { followFocus() }
         guard dockedCount > 0 else {
             coveredColumns = []
             revealedColumn = nil
@@ -589,6 +652,7 @@ final class WindowManager {
                 .forEach { $0.preview.show() }
         }
         hovered = entry
+        parkingMonitor.resumeChecks()
         guard let entry, let edge = entry.dockEdge else { return }
         var lifted = entry.slotFrame
         lifted.origin.x += edge == .left ? 14 : -14
@@ -634,6 +698,7 @@ final class WindowManager {
     private func restore(_ entry: ManagedEntry, to origin: CGPoint) {
         entry.wantsParked = false
         entry.capture.onStopped = nil
+        parkingMonitor.noteCommand(entry.window.id, "restore")
         entry.window.setOrigin(origin)
         entry.window.raise()
         entries.removeAll { $0 === entry }
@@ -774,6 +839,7 @@ final class WindowManager {
         } else {
             oldCapture?.stop()
         }
+        parkingMonitor.noteCommand(window.id, "promote")
         window.setFrame(wasFullView ? session.visible : target)
         window.raise()
 
@@ -835,6 +901,7 @@ final class WindowManager {
     }
 
     private func finishSwitcher() {
+        defer { parkingMonitor.resumeChecks() }
         guard let active = switcher else { return }
         active.timer.invalidate()
         switcher = nil
@@ -962,6 +1029,7 @@ final class WindowManager {
             Log.write("focus: cards done in \(elapsed) ms, \(waiting.count) window(s) left out")
             focus?.cardsReady = true
             focus?.initialDockingDone = true
+            parkingMonitor.resumeChecks()
             if settlesMain { settleMainWindow() }
             return
         }
